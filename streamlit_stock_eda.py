@@ -342,6 +342,8 @@ st.caption(
     prices_tab,
     risk_tab,
     activity_tab,
+    benchmark_tab,
+    portfolio_tab,
     insights_tab,
 ) = st.tabs([
     "Overview",
@@ -349,6 +351,8 @@ st.caption(
     "Prices and returns",
     "Risk and correlation",
     "Trading activity",
+    "Market benchmark",
+    "Portfolio analysis",
     "Key findings",
 ])
 
@@ -498,6 +502,52 @@ with prices_tab:
 
 
 with risk_tab:
+    st.subheader("Risk-Return Analysis")
+
+    risk_return = summary.dropna(
+        subset=["period_return", "annualized_volatility"]
+    ).copy()
+
+    if not risk_return.empty:
+        risk_return["category"] = np.where(
+            risk_return["symbol"] == "SPY",
+            "Market benchmark",
+            "Stock"
+        )
+
+        fig = px.scatter(
+            risk_return,
+            x="annualized_volatility",
+            y="period_return",
+            color="category",
+            text="symbol",
+            title="Risk vs. Return",
+            labels={
+                "annualized_volatility": "Annualized volatility",
+                "period_return": "Period return",
+                "category": "Asset type"
+            },
+            hover_data=["max_drawdown", "observations"]
+        )
+
+        fig.update_traces(
+            textposition="top center",
+            marker=dict(size=12)
+        )
+
+        fig.update_xaxes(tickformat=".0%")
+        fig.update_yaxes(tickformat=".0%")
+        fig.add_hline(y=0, line_dash="dash")
+
+        show_chart(fig)
+
+        st.caption(
+            "Period returns use each ticker's available price history, "
+            "while volatility is annualized."
+        )
+    else:
+        st.info("Not enough data for risk-return analysis.")
+
     st.subheader("Volatility and drawdown")
 
     fig = px.bar(
@@ -645,8 +695,417 @@ with activity_tab:
         st.info("Not enough month-end prices to calculate monthly returns.")
 
 
+with benchmark_tab:
+    st.subheader("Market Benchmark Comparison")
+    st.caption("SPY is used as a proxy for the S&P 500 market.")
+
+    prices_wide = data.pivot(
+        index="trade_date",
+        columns="symbol",
+        values="price"
+    ).sort_index()
+
+    if "SPY" not in prices_wide.columns:
+        st.info("Select SPY in the sidebar to enable benchmark analysis.")
+
+    elif prices_wide.shape[1] < 2:
+        st.info("Select at least one stock in addition to SPY.")
+
+    else:
+        common = prices_wide.dropna()
+
+        if len(common) >= 2:
+            period_returns = common.iloc[-1] / common.iloc[0] - 1
+
+            benchmark = pd.DataFrame({
+                "symbol": period_returns.index,
+                "period_return": period_returns.values
+            })
+
+            benchmark["excess_pp"] = (
+                benchmark["period_return"] - period_returns["SPY"]
+            ) * 100
+
+            benchmark = benchmark.sort_values(
+                "excess_pp", ascending=False
+            )
+
+            benchmark["performance"] = np.where(
+                benchmark["symbol"] == "SPY",
+                "Benchmark",
+                np.where(
+                    np.isclose(benchmark["excess_pp"], 0),
+                    "Matched benchmark",
+                    np.where(
+                        benchmark["excess_pp"] > 0,
+                        "Outperformed",
+                        "Underperformed"
+                    )
+                )
+            )
+
+            fig = px.bar(
+                benchmark,
+                x="symbol",
+                y="excess_pp",
+                color="performance",
+                title="Return Relative to SPY",
+                labels={
+                    "symbol": "Ticker",
+                    "excess_pp": "Return difference"
+                },
+                color_discrete_map={
+                    "Outperformed": "#2ca02c",
+                    "Underperformed": "#d62728",
+                    "Benchmark": "#888888",
+                    "Matched benchmark": "#aaaaaa"
+                }
+            )
+
+            fig.update_yaxes(ticksuffix=" pp")
+            fig.add_hline(y=0)
+            show_chart(fig)
+
+            st.caption(
+                f"Common comparison period: "
+                f"{common.index[0]:%Y-%m-%d} to "
+                f"{common.index[-1]:%Y-%m-%d}."
+            )
+
+            stocks = benchmark[benchmark["symbol"] != "SPY"]
+            top = stocks.iloc[0]
+
+            st.markdown(
+                f"**Best relative performer:** {top['symbol']} "
+                f"({top['excess_pp']:+.2f} percentage points "
+                f"relative to SPY)."
+            )
+
+            st.markdown(
+                f"**Market return:** {period_returns['SPY']:+.2%}."
+            )
+
+        else:
+            st.info("Not enough common price dates for comparison.")
+
+        st.subheader("Market Beta")
+
+        daily = prices_wide.pct_change(fill_method=None)
+        beta_rows = []
+
+        for symbol in daily.columns:
+            if symbol == "SPY":
+                continue
+
+            pair = daily[[symbol, "SPY"]].dropna()
+            market_var = pair["SPY"].var()
+
+            if len(pair) >= 30 and market_var > 0:
+                beta = pair[symbol].cov(pair["SPY"]) / market_var
+
+                beta_rows.append({
+                    "symbol": symbol,
+                    "beta": beta,
+                    "observations": len(pair)
+                })
+
+        beta_df = pd.DataFrame(beta_rows)
+
+        if not beta_df.empty:
+            beta_df = pd.concat([
+                beta_df,
+                pd.DataFrame([{
+                    "symbol": "SPY",
+                    "beta": 1.0,
+                    "observations": daily["SPY"].count()
+                }])
+            ], ignore_index=True)
+
+            fig = px.bar(
+                beta_df.sort_values("beta", ascending=False),
+                x="symbol",
+                y="beta",
+                title="Market Beta Relative to SPY",
+                labels={"symbol": "Ticker", "beta": "Market Beta"},
+                hover_data=["observations"]
+            )
+
+            fig.add_hline(y=1, line_dash="dash")
+            fig.add_hline(y=0)
+
+            show_chart(fig)
+
+            st.caption(
+                "Beta is estimated using at least 30 overlapping "
+                "daily returns. Missing prices are not forward-filled."
+            )
+
+            stock_betas = beta_df[beta_df["symbol"] != "SPY"]
+            highest = stock_betas.loc[stock_betas["beta"].idxmax()]
+
+            st.markdown(
+                f"**Highest estimated market beta:** "
+                f"{highest['symbol']} ({highest['beta']:.2f})."
+            )
+
+            negative = stock_betas.loc[
+                stock_betas["beta"] < 0, "symbol"
+            ].tolist()
+
+            if negative:
+                st.markdown(
+                    "**Negative beta:** " + ", ".join(negative) +
+                    " showed an inverse relationship with the market "
+                    "during the selected sample."
+                )
+
+        else:
+            st.info("Not enough overlapping daily returns for beta.")
+
+
+portfolio_findings = []
+
+with portfolio_tab:
+    st.subheader("Portfolio Diversification")
+
+    st.caption(
+        "An equal-weight portfolio of the selected assets, "
+        "excluding SPY. SPY is used as the market benchmark."
+    )
+
+    wide = data.pivot(
+        index="trade_date",
+        columns="symbol",
+        values="price"
+    ).sort_index()
+
+    assets = [s for s in wide.columns if s != "SPY"]
+
+    if len(assets) < 2:
+        st.info("Select at least two assets other than SPY.")
+
+    else:
+        portfolio_name = "Equal-weight portfolio"
+        common = wide.dropna()
+
+        if len(common) < 2:
+            st.info("Not enough common price dates.")
+
+        else:
+            interval_returns = common.pct_change(
+                fill_method=None
+            ).iloc[1:]
+
+            interval_returns[portfolio_name] = (
+                interval_returns[assets].mean(axis=1)
+            )
+
+            wealth = pd.concat([
+                pd.DataFrame(
+                    1.0,
+                    index=common.index[:1],
+                    columns=interval_returns.columns
+                ),
+                (1 + interval_returns).cumprod()
+            ])
+
+            show_individual = st.checkbox(
+                "Show individual assets",
+                value=True
+            )
+
+            plot_columns = [portfolio_name]
+
+            if "SPY" in wealth.columns:
+                plot_columns.append("SPY")
+
+            if show_individual:
+                plot_columns.extend(assets)
+
+            plot_data = (
+                wealth[plot_columns] - 1
+            ).reset_index().melt(
+                id_vars="trade_date",
+                var_name="asset",
+                value_name="cumulative_return"
+            )
+
+            fig = px.line(
+                plot_data,
+                x="trade_date",
+                y="cumulative_return",
+                color="asset",
+                title="Portfolio vs. Individual Assets",
+                labels={
+                    "trade_date": "Date",
+                    "cumulative_return": "Cumulative return",
+                    "asset": "Asset"
+                }
+            )
+
+            fig.update_yaxes(tickformat=".0%")
+
+            fig.update_traces(
+                selector=dict(name=portfolio_name),
+                line=dict(width=4)
+            )
+
+            show_chart(fig)
+
+            positions = wide.index.get_indexer(common.index)
+
+            daily_sample = interval_returns.loc[
+                np.diff(positions) == 1
+            ]
+
+            metrics = pd.DataFrame({
+                "period_return": wealth.iloc[-1] - 1,
+                "annualized_volatility": (
+                    daily_sample.std() * np.sqrt(252)
+                    if len(daily_sample) >= 30
+                    else np.nan
+                ),
+                "max_drawdown": (
+                    wealth / wealth.cummax() - 1
+                ).min()
+            }).rename_axis("asset").reset_index()
+
+            st.subheader("Portfolio Performance Summary")
+
+            display = metrics.copy()
+
+            for col in [
+                "period_return",
+                "annualized_volatility",
+                "max_drawdown"
+            ]:
+                display[col] = display[col].map(
+                    lambda x: f"{x:.2%}"
+                    if pd.notna(x) else "N/A"
+                )
+
+            st.dataframe(
+                display,
+                width="stretch",
+                hide_index=True
+            )
+
+            vol_data = metrics.dropna(
+                subset=["annualized_volatility"]
+            ).copy()
+
+            if not vol_data.empty:
+
+                vol_data["category"] = np.where(
+                    vol_data["asset"] == portfolio_name,
+                    "Portfolio",
+                    np.where(
+                        vol_data["asset"] == "SPY",
+                        "Benchmark",
+                        "Individual asset"
+                    )
+                )
+
+                fig = px.bar(
+                    vol_data.sort_values(
+                        "annualized_volatility"
+                    ),
+                    x="asset",
+                    y="annualized_volatility",
+                    color="category",
+                    title="Portfolio Risk Comparison",
+                    labels={
+                        "asset": "Asset",
+                        "annualized_volatility":
+                            "Annualized volatility"
+                    }
+                )
+
+                fig.update_yaxes(tickformat=".0%")
+                show_chart(fig)
+
+                portfolio_vol = daily_sample[
+                    portfolio_name
+                ].std() * np.sqrt(252)
+
+                average_vol = (
+                    daily_sample[assets].std()
+                    * np.sqrt(252)
+                ).mean()
+
+                reduction = average_vol - portfolio_vol
+
+                portfolio_findings.append(
+                    f"**Diversification:** Portfolio volatility "
+                    f"was {portfolio_vol:.2%}, compared with "
+                    f"{average_vol:.2%} average individual "
+                    f"asset volatility."
+                )
+
+                if reduction > 0:
+                    portfolio_findings.append(
+                        f"**Risk reduction:** "
+                        f"{reduction * 100:.2f} percentage "
+                        f"points below average individual "
+                        f"asset volatility."
+                    )
+
+                if "XOM" in assets:
+                    without_xom = [
+                        s for s in assets if s != "XOM"
+                    ]
+
+                    vol_without_xom = (
+                        daily_sample[without_xom]
+                        .mean(axis=1).std() * np.sqrt(252)
+                    )
+
+                    portfolio_findings.append(
+                        f"**XOM comparison:** Portfolio "
+                        f"volatility was {portfolio_vol:.2%} "
+                        f"with XOM and "
+                        f"{vol_without_xom:.2%} without XOM."
+                    )
+
+            if "SPY" in wealth.columns:
+                difference = (
+                    wealth[portfolio_name].iloc[-1]
+                    - wealth["SPY"].iloc[-1]
+                )
+
+                portfolio_findings.append(
+                    f"**Portfolio vs. SPY:** "
+                    f"{difference * 100:+.2f} percentage "
+                    f"points over the common sample period."
+                )
+
+            st.subheader("Portfolio Insights")
+
+            for finding in portfolio_findings:
+                st.markdown(finding)
+
+            st.caption(
+                f"{len(assets)} portfolio assets | "
+                f"{len(common)} common price dates | "
+                f"{len(daily_sample)} daily return observations"
+            )
+
+            st.caption(
+                "The hypothetical portfolio is rebalanced at "
+                "each common price date, without trading costs. "
+                "Missing prices are not forward-filled. "
+                "Volatility uses adjacent observed trading "
+                "sessions and requires at least 30 returns. "
+                "Drawdown is measured on common price dates."
+            )
+
+
 with insights_tab:
     st.subheader("Key findings")
+
+    for finding in portfolio_findings:
+        st.markdown(finding)
+
 
     valid_perf = summary[
         (summary["observations"] >= 2) & summary["period_return"].notna()
