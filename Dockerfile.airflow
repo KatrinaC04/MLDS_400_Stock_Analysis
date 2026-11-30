@@ -1,3 +1,6 @@
 FROM apache/airflow:2.9.3-python3.12
 RUN mkdir -p /opt/airflow/db
-RUN pip install --no-cache-dir "psycopg[binary]" python-dotenv requests
+RUN pip install --no-cache-dir \
+    "psycopg[binary]==3.3.9" \
+    "python-dotenv==1.2.4" \
+    "requests==2.34.2"
