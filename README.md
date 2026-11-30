@@ -1,24 +1,52 @@
+# MLDS 400 Stock Market Data Pipeline
 
-# MLDS 400 Stock Analysis
+This project implements an end-to-end data engineering pipeline for U.S. stock
+market analysis. It retrieves data from the Marketstack V2 API, preserves the
+original responses as raw JSON, normalizes the data into PostgreSQL, orchestrates
+the workflow with Apache Airflow, performs automated quality checks, records
+pipeline metrics, and exposes an interactive Streamlit EDA application.
 
-## 1. Project Overview
+## Architecture
 
-This project builds a Python-based data ingestion pipeline for stock market analysis using the Marketstack V2 API.
+```text
+Marketstack V2 API
+        |
+        v
+Raw JSON files (data/raw)
+        |
+        v
+Python validation and normalization
+        |
+        v
+PostgreSQL 16 (Docker volume)
+        |
+        +----> automated quality checks
+        +----> pipeline_runs metrics
+        +----> Streamlit EDA
 
-The dataset includes 24 U.S. stocks across six sectors and SPY (S&P 500 ETF) as a market benchmark.
+Airflow orchestrates bootstrap, incremental, and load-only runs.
+```
 
-The pipeline supports:
-- Historical End-of-Day (EOD) data collection
-- Ticker information retrieval
-- API pagination, retries, and request throttling
-- Incremental EOD ingestion
-- Raw JSON storage with separate data quality checks
+The project follows an ETL pattern: API responses are extracted into an
+unchanged raw layer, transformed in Python, and loaded into normalized
+PostgreSQL tables through parameterized SQL upserts.
 
-The collected data will support downstream database development and exploratory data analysis (EDA).
+## Key Features
 
-## 2. Data Scope
+- Marketstack API pagination, retries, throttling, and error handling
+- Initial historical ingestion and incremental EOD updates
+- Unmodified Raw JSON storage
+- PostgreSQL schema with primary keys, foreign keys, checks, and indexes
+- Idempotent loading through composite unique constraints and upserts
+- Airflow credit protection, task dependencies, retries, and run metrics
+- Automated row-count, duplicate-key, and missing-price checks
+- Interactive price, return, risk, benchmark, and portfolio analysis
+- Dockerized PostgreSQL and Airflow services with persistent volumes
 
-### Stock Universe
+## Data Scope
+
+The original analysis uses 24 U.S. stocks across six sectors and SPY as a
+market benchmark.
 
 | Sector | Symbols |
 |---|---|
@@ -30,278 +58,224 @@ The collected data will support downstream database development and exploratory 
 | Industrials | CAT, DE, HON, UNP |
 | Benchmark | SPY |
 
-**Total:** 25 symbols (24 stocks + SPY)
+The initial project dataset covers January 1 through November 19, 2026, at a
+daily frequency. It contains 25 symbols, 5,575 EOD records, and 87 positive
+dividend events after database normalization.
 
-### Historical Period
-
-- Start date: January 1, 2026
-- End date: November 19, 2026
-- Frequency: Daily (trading days only)
-- Source: Marketstack V2 API
-
-The initial dataset uses a fixed date range for consistency and reproducibility.
-
-### API Endpoints
+The project uses these Marketstack endpoints:
 
 | Endpoint | Purpose |
 |---|---|
-| `/v2/eod` | Historical daily market data |
-| `/v2/tickers/{symbol}` | Ticker and company information |
+| `/v2/eod` | Historical end-of-day prices, volume, splits, and dividends |
+| `/v2/tickers/{symbol}` | Company, sector, industry, and exchange metadata |
 
-All available API fields are preserved in the raw JSON files.
-
-EOD records include dates, OHLC prices, adjusted prices, volume, dividends, and split factors, among other fields.
-
-Ticker records include symbols, company names, sectors, industries, and other available metadata.
-
-## 3. Project Structure
+## Repository Structure
 
 ```text
 MLDS_400_Stock_Analysis/
-├── src/
-│   ├── __init__.py
-│   ├── api_client.py
-│   └── ingest.py
-├── tests/
-│   ├── test_api_client.py
-│   └── test_ingest.py
+├── dags/
+│   └── marketstack_pipeline.py    # Airflow orchestration
 ├── data/
-│   └── raw/                  # Local data, excluded from Git
+│   └── raw/                       # Generated API data; excluded from Git
 │       ├── eod/
 │       └── tickers/
-├── .env                      # Local API key, excluded from Git
-├── .gitignore
+├── docs/
+│   └── Final Project.ipynb        # Original project requirements
+├── presentation/                  # Final PPTX/PDF presentation files
+├── sql/
+│   └── schema.sql                 # PostgreSQL schema and indexes
+├── src/
+│   ├── api_client.py              # Marketstack client
+│   ├── ingest.py                  # Raw API ingestion
+│   └── db.py                      # PostgreSQL loader and quality checks
+├── tests/
+│   ├── test_api_client.py
+│   ├── test_ingest.py
+│   └── test_db.py
+├── Dockerfile.airflow
+├── docker-compose.yml
+├── streamlit_stock_eda.py
 ├── requirements.txt
+├── .env.example
 └── README.md
 ```
 
-- `api_client.py`: Handles API requests, pagination, retries, and throttling.
-- `ingest.py`: Defines the stock universe, retrieval functions, file storage, and CLI.
-- `tests/`: Contains unit tests using mocked API responses.
-- `data/raw/`: Stores unmodified API records as JSON files.
+## Prerequisites
 
-## 4. Environment Setup
+- Docker Desktop with Docker Compose
+- Python 3.12
+- A valid Marketstack API key
+- Sufficient Marketstack API credits for the requested symbols and endpoints
 
-### Create and Activate the Environment
+Raw API data is intentionally not committed to this repository. A new user
+creates the raw layer by running the Airflow pipeline in `bootstrap` mode with
+their own API key.
 
-Python 3.12 is used for this project.
+## Environment Setup
+
+Clone the repository and enter the project directory:
+
+```bash
+git clone https://github.com/KatrinaC04/MLDS_400_Stock_Analysis.git
+cd MLDS_400_Stock_Analysis
+```
+
+Create the local environment file:
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and provide a Marketstack key:
+
+```env
+MARKETSTACK_API_KEY=your_api_key_here
+
+POSTGRES_DB=stock_analysis
+POSTGRES_USER=stock_user
+POSTGRES_PASSWORD=stock_password
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+```
+
+Never commit `.env` or an API key to GitHub.
+
+To run Python commands outside Docker, create an environment and install the
+dependencies:
 
 ```bash
 conda create -n stock_pipeline python=3.12 -y
 conda activate stock_pipeline
-```
-
-Install the required dependencies:
-
-```bash
 python -m pip install -r requirements.txt
 ```
 
-### Configure the API Key
+## Start PostgreSQL and Airflow
 
-Create a `.env` file in the project root:
-
-```text
-MARKETSTACK_API_KEY=your_api_key_here
-```
-
-Obtain an API key from [Marketstack](https://marketstack.com/).
-
-Never commit API keys to GitHub. Each team member can configure their own key locally.
-
-## 5. Running the Pipeline
-
-Run the following commands from the project root directory.
-
-### Preview Mode
-
-Inspect the stock universe and date range without sending API requests.
+Build and start the services:
 
 ```bash
-python -m src.ingest --mode preview
-```
-
-### Initial EOD Ingestion
-
-Download historical EOD data for all 25 symbols:
-
-```bash
-python -m src.ingest --mode eod --confirm-live
-```
-
-To retrieve one symbol only:
-
-```bash
-python -m src.ingest --mode eod --symbols AAPL --confirm-live
-```
-
-Existing output files are skipped to avoid unnecessary repeated requests.
-
-### Ticker Information Ingestion
-
-Download ticker information for the 24 individual stocks:
-
-```bash
-python -m src.ingest --mode tickers --confirm-live
-```
-
-SPY is excluded from the default ticker selection but can be downloaded separately:
-
-```bash
-python -m src.ingest --mode tickers --symbols SPY --confirm-live
-```
-
-### Incremental EOD Ingestion
-
-Update an existing stock dataset to a specified end date:
-
-```bash
-python -m src.ingest --mode incremental --symbols AAPL --date-to 2026-11-23 --confirm-live
-```
-
-The pipeline identifies the latest locally saved trading date and requests records starting from the following calendar day.
-
-**Notes:**
-- Initial EOD ingestion must be completed first.
-- Already covered date ranges are skipped.
-- Incremental results are saved separately without overwriting existing files.
-- Incremental ingestion does not automatically detect or backfill missing historical dates.
-- Use an end date for which market data is available.
-
-**API usage:** Live requests consume API credits. Pagination and retries may result in additional calls. Monitor usage in the Marketstack dashboard.
-
-## 6. Raw Data Storage
-
-Data is stored as JSON without filtering or imputing fields.
-
-Example output files:
-
-```text
-data/raw/eod/AAPL_2026-01-01_2026-11-19.json
-data/raw/tickers/AAPL.json
-```
-
-Incremental EOD data is saved in additional date-range-specific files.
-
-**Initial ingestion results:**
-
-| Dataset | Files | Records |
-|---|---:|---:|
-| EOD | 25 | 5,575 |
-| Ticker Information | 25 | 25 |
-
-Each symbol has 223 EOD records in the initial dataset.
-
-Raw data is excluded from Git through `.gitignore` and must be shared separately with downstream team members.
-
-## 7. Data Quality Findings
-
-Basic validation was performed on the initial EOD and ticker datasets.
-
-### EOD Data
-
-| Check | Result |
-|---|---:|
-| Total records | 5,575 |
-| Duplicate dates within symbols | 0 |
-| Invalid symbols or out-of-range dates | 0 |
-| Missing `close` | 70 |
-| Missing `adj_close` | 70 |
-
-Missing adjusted closing prices are concentrated on:
-
-| Date | Affected symbols |
-|---|---:|
-| 2026-06-09 | 24 |
-| 2026-06-10 | 24 |
-| 2026-06-15 | 22 |
-
-These missing values are preserved in the raw dataset. Their upstream cause has not been confirmed.
-
-### Ticker Information
-
-All 25 ticker files passed the basic checks for symbol consistency and required company metadata.
-
-Some API classifications differ from the project's sector labels:
-- Financials → Financial Services
-- Consumer Staples → Consumer Defensive
-
-SPY does not have an assigned sector, as it is an ETF benchmark.
-
-Sector standardization and missing-value treatment are left to downstream data processing.
-
-## 8. Testing
-
-Run all unit tests:
-
-```bash
-python -m pytest tests/ -v
-```
-
-The test suite covers:
-- API pagination, retries, and rate limiting
-- Stock universe configuration
-- EOD and ticker retrieval
-- Raw JSON storage
-- Skipping existing files
-- Incremental ingestion
-- Incremental CLI argument handling
-- Raw JSON parsing and file discovery
-- Exchange, EOD price, and dividend database mappings
-
-Tests use mocked responses and do not consume API credits.
-
-Initial EOD and ticker ingestion were also verified using live Marketstack requests. Incremental ingestion has been unit-tested but has not yet undergone a live integration test.
-
-## 9. Limitations and Next Steps
-
-- API access and historical coverage depend on the Marketstack subscription plan.
-- Existing files are skipped; the pipeline does not automatically repair incomplete files.
-- Incremental ingestion uses the latest saved date and does not detect historical gaps.
-- Raw data is normalized and loaded into PostgreSQL by `src/db.py`.
-- Exchange, dividend, and split attributes may appear in the retrieved records, but separate ingestion pipelines for those endpoints are not included.
-
-Next steps include Airflow orchestration, sector standardization, and EDA.
-
-## 10. Data Handoff
-
-The repository contains the ingestion code, dependencies, and tests.
-
-The 50 initial raw JSON files are stored locally and are not included in GitHub. Team members requiring these files should obtain the dataset separately.
-
-Downstream processing should preserve source records, distinguish SPY from individual stocks, and document any transformations applied.
-
-## 11. PostgreSQL Database
-
-The database layer uses PostgreSQL 16 in Docker. Its normalized schema is
-defined in `sql/schema.sql` and contains four tables:
-
-- `exchanges`: exchange reference data, unique by MIC
-- `tickers`: security metadata, unique by symbol
-- `eod_prices`: daily OHLCV data, unique by ticker and date
-- `dividends`: positive dividend events derived from EOD data
-
-Copy the environment template and start PostgreSQL:
-
-```bash
-cp .env.example .env
-docker compose up -d
+docker compose up -d --build
 docker compose ps
 ```
 
-The schema is applied automatically when the PostgreSQL volume is created for
-the first time. Install Python dependencies and load the raw JSON data:
+Docker Compose starts:
 
-```bash
-python -m pip install -r requirements.txt
-python -m src.db
+- PostgreSQL 16 on `localhost:5432` by default
+- Airflow webserver and scheduler on `http://localhost:8080`
+- a named PostgreSQL volume that preserves database data across container
+  restarts
+- an Airflow metadata volume
+
+The PostgreSQL image automatically applies `sql/schema.sql` when its data
+volume is initialized for the first time.
+
+Open Airflow at <http://localhost:8080> and sign in with the local development
+credentials:
+
+```text
+username: admin
+password: admin
 ```
 
-The loader is idempotent: rerunning it updates existing rows through PostgreSQL
-upserts instead of creating duplicates. For the initial dataset, the expected
-quality-check results are:
+These credentials are for local course-project use only.
 
-| Check | Expected result |
+## Airflow Pipeline Modes
+
+Trigger the `marketstack_pipeline` DAG with one of three ingestion modes.
+
+| Mode | Behavior | API usage |
+|---|---|---:|
+| `bootstrap` | Downloads initial ticker metadata and historical EOD data, then loads PostgreSQL | ticker + EOD credits |
+| `incremental` | Starts after each symbol's latest locally saved EOD date, saves new JSON, and reloads PostgreSQL | EOD credits only |
+| `load_only` | Skips API calls and loads existing Raw JSON into PostgreSQL | 0 credits |
+
+Expected DAG parameters include:
+
+| Parameter | Meaning |
+|---|---|
+| `ingestion_mode` | `bootstrap`, `incremental`, or `load_only` |
+| `symbols` | Symbols included in the API request |
+| `date_from` | Initial historical start date for bootstrap runs |
+| `date_to` | Historical or incremental end date |
+
+For the original project dataset, use all 25 symbols and the fixed historical
+period from `2026-01-01` through `2026-11-19`. API access to that historical
+range depends on the user's Marketstack subscription and the date of execution.
+
+The intended task flow is:
+
+```text
+branch_ingestion_mode
+    ├── bootstrap:   credit_guard -> ingest_tickers -> ingest_initial_eod
+    ├── incremental: credit_guard -> ingest_incremental_eod
+    └── load_only:   skip_ingest
+                              |
+                              v
+                         load_tickers
+                              |
+                              v
+                           load_eod
+                              |
+                              v
+                       quality_checks
+                              |
+                              v
+                       log_run_metrics
+```
+
+The DAG is manually triggered to prevent accidental API-credit use. The credit
+guard estimates the credits required by a run and blocks requests that exceed
+the configured safety threshold.
+
+## Raw Data Layer
+
+API responses are saved without filtering or imputing fields:
+
+```text
+data/raw/tickers/AAPL.json
+data/raw/eod/AAPL_2026-01-01_2026-11-19.json
+```
+
+Incremental responses are stored in additional date-range-specific files rather
+than overwriting the initial extraction. Existing files are skipped to avoid
+unnecessary repeated API calls.
+
+The database loader reads all matching Raw JSON files, so `load_only` can be
+used to rebuild or update PostgreSQL without consuming API credits.
+
+## PostgreSQL Data Model
+
+The normalized schema contains five tables:
+
+| Table | Purpose | Business uniqueness rule |
+|---|---|---|
+| `exchanges` | Exchange reference information | `mic` |
+| `tickers` | Security and company metadata | `symbol` |
+| `eod_prices` | Daily OHLCV and adjusted prices | `(ticker_id, price_date)` |
+| `dividends` | Positive dividend events extracted from EOD records | `(ticker_id, dividend_date)` |
+| `pipeline_runs` | Airflow status, duration, row, and credit metrics | Operational log |
+
+The loader uses PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` statements. A new
+business key is inserted; an existing key is updated instead of duplicated.
+This makes database loading idempotent and safe to rerun.
+
+The named Docker volume stores PostgreSQL's database files outside the
+container. `docker compose down` removes the containers but preserves the data.
+Running `docker compose down -v` also deletes the volumes and database data.
+
+## Data Quality and Pipeline Metrics
+
+The database quality checks report:
+
+- table row counts
+- duplicate `(ticker_id, price_date)` combinations
+- missing `close`
+- missing `adj_close`
+- the missing-close ratio
+
+The initial dataset produced:
+
+| Check | Result |
 |---|---:|
 | Exchanges | 3 |
 | Tickers | 25 |
@@ -311,74 +285,124 @@ quality-check results are:
 | Missing `adj_close` | 70 |
 | Duplicate ticker/date keys | 0 |
 
-Stop the database without deleting its persistent volume:
+Missing prices are preserved as PostgreSQL `NULL` values rather than imputed.
+The raw data also contains two zero-valued SPY closing prices on April 7 and 8,
+2026. The Streamlit application treats these as invalid prices, so its
+missing-or-invalid price metric is 72 rather than 70.
+
+Every DAG run writes per-task status, start and end times, duration, loaded rows,
+and API credits to `pipeline_runs`. It also writes an `__pipeline_total__` row.
+The total status is `failed` if any upstream task fails or is upstream-failed;
+otherwise it is `success`. Tasks skipped by the selected branch do not make the
+pipeline fail.
+
+Inspect recent metrics with:
+
+```bash
+docker compose exec postgres psql \
+  -U stock_user -d stock_analysis \
+  -c "SELECT run_id, task_id, status, duration_sec, rows_loaded, api_credits_used FROM pipeline_runs ORDER BY id DESC LIMIT 30;"
+```
+
+## Exploratory Data Analysis
+
+Start the Streamlit application from the project root after PostgreSQL contains
+the EOD data:
+
+```bash
+streamlit run streamlit_stock_eda.py
+```
+
+Open <http://localhost:8501>. The application supports:
+
+- ticker and date filters
+- adjusted-close or close-based calculations
+- cumulative and period returns
+- annualized volatility and maximum drawdown
+- return correlations and large-move detection
+- trading-volume and calendar analysis
+- comparison with SPY, including estimated beta
+- equal-weight portfolio analysis
+- database quality and Airflow-run views
+
+### Key Findings from the Initial Dataset
+
+The following results use adjusted closing prices over the original fixed
+2026 analysis period:
+
+- COP had the highest period return, approximately **+39.6%**.
+- NVDA had the lowest period return, approximately **-22.7%**.
+- AVGO had the highest annualized volatility, approximately **47.2%**.
+- CAT experienced the deepest maximum drawdown, approximately **-49.5%**.
+- GS and MS had the strongest absolute daily-return correlation,
+  approximately **0.87**.
+- SPY returned approximately **+4.8%** over its available period.
+- Across 218 common price dates, the hypothetical equal-weight portfolio
+  returned approximately **+18.7%**, about **13.9 percentage points above SPY**.
+- Equal-weight portfolio volatility was approximately **10.6%**, compared with
+  approximately **29.3% average individual-asset volatility**. This result is
+  descriptive and excludes transaction costs.
+
+EDA results depend on the selected date range, price field, symbols, and data
+available from the API. The dashboard is intended for exploratory analysis, not
+investment advice.
+
+## Testing
+
+Run the unit tests without consuming API credits:
+
+```bash
+python -m pytest tests/ -v
+```
+
+The tests use mocked API and database objects and cover:
+
+- pagination, retries, rate limiting, and API errors
+- stock-universe configuration
+- Raw JSON file creation and skip-existing behavior
+- incremental date calculations
+- exchange, ticker, price, and dividend database mappings
+- missing values and dividend-event filtering
+
+The initial database load and quality results were also verified against the
+locally retrieved Marketstack data.
+
+## Limitations and Reproducibility
+
+- **Future API availability:** The pipeline is rerunnable, but the historical
+  range returned by Marketstack depends on the subscription plan and the data
+  available at execution time. Future API runs may process a different date
+  range and may not reproduce the exact 2026 dataset analyzed here.
+- **Historical gap detection:** Incremental ingestion starts from the day after
+  the latest locally saved date. It does not automatically detect or backfill
+  missing trading dates within an already downloaded date range.
+- Live API requests consume credits based on the requested endpoints and number
+  of symbols.
+- Existing Raw JSON files are skipped; the pipeline does not automatically
+  repair a partially written file.
+- API sector classifications may differ from the sector groupings used to
+  define the original stock universe. SPY is an ETF benchmark and may not have
+  a sector classification.
+
+### Long-Term Execution
+
+Five years from now, users should still be able to run the same pipeline with a
+valid Marketstack API key, retrieve the historical data available at that time,
+and execute the same Raw JSON storage, PostgreSQL loading, quality-check, and
+EDA workflow. Because API historical coverage and source data may change,
+future analytical results may differ from the 2026 findings above.
+
+## Stop or Reset the Environment
+
+Stop the containers while preserving the database volumes:
 
 ```bash
 docker compose down
 ```
 
-## 12. Airflow Orchestration
-
-The DAG `marketstack_pipeline` (in `dags/`) orchestrates the full flow:
-`branch_ingest -> (credit_guard -> ingest_incremental | skip_ingest) -> load_tickers -> load_eod -> quality_checks -> log_run_metrics`
-
-It reuses the existing functions: `ingest_eod_incremental` from `src/ingest.py` and `load_tickers`, `load_eod_data`, `run_quality_checks` from `src/db.py`.
-
-### Prerequisites
-
-1. Docker Desktop is running.
-2. Raw data is placed at `data/raw/eod/` and `data/raw/tickers/` (25 files each; not tracked by Git, obtain it from Part A).
-3. `cp .env.example .env`. Add `MARKETSTACK_API_KEY=...` only if you want to call the API.
-4. If port 5432 is already in use on your machine, set `POSTGRES_PORT=5433` in `.env`. The Airflow container is not affected, it connects to PostgreSQL internally.
-
-### Start
+Delete the containers and all project volumes only when a full reset is
+intended:
 
 ```bash
-docker compose up -d --build
+docker compose down -v
 ```
-
-Open http://localhost:8080 (username `admin`, password `admin`), then click Trigger DAG w/ config on `marketstack_pipeline`. The first run takes a few minutes because the Airflow image has to be built.
-
-### DAG parameters
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `run_ingest` | false | If true, calls the Marketstack API (uses credits). If false, only loads existing raw JSON into PostgreSQL (0 credits). |
-| `symbols` | AAPL, JPM, XOM, SPY | Symbols for incremental ingestion (1 credit per symbol). |
-| `date_to` | empty | Incremental end date (YYYY-MM-DD). Empty means the run date. Weekend dates are skipped. |
-
-The first run with `run_ingest = false` performs the initial database load. Re-running it does not create duplicates.
-
-### Free-tier credit protection
-
-The free plan allows 100 credits per month and each symbol in a request costs 1 credit. `credit_guard` blocks a run if estimated monthly usage would exceed 90 credits (the initial ingestion is counted as 50). The DAG is manual-trigger only (`schedule=None`) so that it cannot silently use up the quota.
-
-### Pipeline metrics
-
-Every run writes per-task status, duration, rows loaded and credits used to the `pipeline_runs` table, plus an end-to-end total row (`__pipeline_total__`):
-
-```bash
-docker compose exec postgres psql -U stock_user -d stock_analysis -c "SELECT task_id, status, duration_sec, rows_loaded, api_credits_used FROM pipeline_runs ORDER BY id;"
-```
-
-### Data quality in the DAG
-
-`quality_checks` reuses `run_quality_checks` and fails on an empty `eod_prices` table, duplicate (ticker, date) keys, or a missing-`close` ratio above 2%. The 70 known missing `close` / `adj_close` records (see Section 7) are tolerated; a warning is logged if the count grows beyond 70.
-
-### Status
-
-The initial load through the DAG was verified: 25 tickers, 5,575 EOD prices and 70 missing `close`, matching the expected results in Section 11. The live incremental path (`run_ingest = true`) is implemented but has not yet been tested against the API.
-
-
-## 13. Streamlit EDA
-Run the following if you have not already
-```bash
-docker compose up -d
-```
-
-If `Container stock-analysis-postgres` is Healthy, run the following:
-```bash
-streamlit run streamlit_stock_eda.py
-```
-
-Ctrl+click on the local url: http://localhost:8501
