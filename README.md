@@ -368,3 +368,11 @@ docker compose exec postgres psql -U stock_user -d stock_analysis -c "SELECT tas
 ### Status
 
 The initial load through the DAG was verified: 25 tickers, 5,575 EOD prices and 70 missing `close`, matching the expected results in Section 11. The live incremental path (`run_ingest = true`) is implemented but has not yet been tested against the API.
+
+
+## Streamlit EDA
+
+```bash
+streamlit run streamlit_stock_eda.py
+```
+Ctrl+click on the local url: http://localhost:8501
