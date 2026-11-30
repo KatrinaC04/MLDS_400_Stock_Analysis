@@ -376,13 +376,6 @@ locally retrieved Marketstack data.
 - **Historical gap detection:** Incremental ingestion starts from the day after
   the latest locally saved date. It does not automatically detect or backfill
   missing trading dates within an already downloaded date range.
-- Live API requests consume credits based on the requested endpoints and number
-  of symbols.
-- Existing Raw JSON files are skipped; the pipeline does not automatically
-  repair a partially written file.
-- API sector classifications may differ from the sector groupings used to
-  define the original stock universe. SPY is an ETF benchmark and may not have
-  a sector classification.
 
 ### Long-Term Execution
 
