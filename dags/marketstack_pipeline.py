@@ -123,10 +123,13 @@ def log_metrics_fn(**ctx):
     from src import db
     dag_run, ti = ctx["dag_run"], ctx["ti"]
     rows, starts, ends = [], [], []
+    task_instances = [
+        task_instance
+        for task_instance in dag_run.get_task_instances()
+        if task_instance.task_id != ti.task_id
+    ]
 
-    for t in dag_run.get_task_instances():
-        if t.task_id == ti.task_id:
-            continue
+    for t in task_instances:
         out = ti.xcom_pull(task_ids=t.task_id)
         rows_loaded = None
         credits = 0
@@ -144,7 +147,13 @@ def log_metrics_fn(**ctx):
 
     if starts and ends:
         total = (max(ends) - min(starts)).total_seconds()
-        rows.append((dag_run.run_id, "__pipeline_total__", "success",
+        failed_states = {"failed", "upstream_failed"}
+        pipeline_status = (
+            "failed"
+            if any(t.state in failed_states for t in task_instances)
+            else "success"
+        )
+        rows.append((dag_run.run_id, "__pipeline_total__", pipeline_status,
                      min(starts), max(ends), total, None, 0))
 
     with db.get_connection() as conn, conn.cursor() as cur:
