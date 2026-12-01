@@ -62,6 +62,11 @@ The initial project dataset covers January 1 through November 19, 2026, at a
 daily frequency. It contains 25 symbols, 5,575 EOD records, and 87 positive
 dividend events after database normalization.
 
+This is the original analysis snapshot, not the default date range for future
+runs. Initial EOD ingestion now defaults to the most recent 12 months. For the
+Marketstack Free Plan, users can select a start and end date within this rolling
+window; invalid date ranges are rejected before API requests are sent.
+
 The project uses these Marketstack endpoints:
 
 | Endpoint | Purpose |
@@ -197,6 +202,18 @@ Expected DAG parameters include:
 | `symbols` | Symbols included in the API request |
 | `date_from` | Initial historical start date for bootstrap runs |
 | `date_to` | Historical or incremental end date |
+
+For a direct Python initial EOD run, both dates can also be set via the CLI:
+
+```bash
+python -m src.ingest --mode eod --symbols AAPL \
+  --date-from 2026-06-01 --date-to 2026-11-19 --confirm-live
+```
+
+Omitting the dates uses the rolling 12-month default. The start date must not
+exceed the end date; future dates and dates older than the Free Plan window are
+rejected. Incremental ingestion still derives its start date from the latest
+locally saved EOD record.
 
 For the original project dataset, use all 25 symbols and the fixed historical
 period from `2026-01-01` through `2026-11-19`. API access to that historical
@@ -361,6 +378,7 @@ The tests use mocked API and database objects and cover:
 - stock-universe configuration
 - Raw JSON file creation and skip-existing behavior
 - incremental date calculations
+- configurable initial EOD dates and Free Plan date-range validation
 - exchange, ticker, price, and dividend database mappings
 - missing values and dividend-event filtering
 

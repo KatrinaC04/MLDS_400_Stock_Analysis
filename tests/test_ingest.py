@@ -199,3 +199,66 @@ def test_cli_incremental():
         "AAPL",
         date_to="2026-11-23"
     )
+
+
+def test_free_plan_date_range():
+    from datetime import date
+    from src.ingest import validate_eod_dates, twelve_months_ago
+
+    today = date(2026, 12, 1)
+    assert twelve_months_ago(today) == date(2025, 12, 1)
+    validate_eod_dates("2026-01-01", "2026-11-19", today=today)
+
+    with pytest.raises(ValueError, match="Free Plan.*12 months"):
+        validate_eod_dates("2024-01-01", "2024-12-31", today=today)
+    with pytest.raises(ValueError, match="on or before"):
+        validate_eod_dates("2026-11-30", "2026-11-01", today=today)
+    with pytest.raises(ValueError, match="future"):
+        validate_eod_dates("2026-11-30", "2026-12-02", today=today)
+
+
+def test_cli_eod_custom_date_range():
+    from datetime import date, timedelta
+    custom_from = (date.today() - timedelta(days=30)).isoformat()
+    custom_to = (date.today() - timedelta(days=3)).isoformat()
+    args = [
+        "ingest", "--mode", "eod", "--symbols", "AAPL",
+        "--date-from", custom_from, "--date-to", custom_to,
+        "--confirm-live",
+    ]
+    with patch("sys.argv", args):
+        with patch("src.ingest.MarketstackClient") as mock_client:
+            with patch("src.ingest.ingest_eod_batch") as mock_batch:
+                main()
+    mock_batch.assert_called_once_with(
+        mock_client.return_value,
+        symbols=["AAPL"],
+        date_from=custom_from, date_to=custom_to,
+    )
+
+
+def test_cli_rejects_older_than_free_plan(capsys):
+    args = [
+        "ingest", "--mode", "eod", "--symbols", "AAPL",
+        "--date-from", "2024-01-01", "--date-to", "2024-12-31",
+        "--confirm-live",
+    ]
+    with patch("sys.argv", args):
+        with patch("src.ingest.MarketstackClient") as mock_client:
+            with pytest.raises(SystemExit) as exc:
+                main()
+    assert exc.value.code == 2
+    assert "Free Plan" in capsys.readouterr().err
+    mock_client.assert_not_called()
+
+
+def test_incremental_rejects_older_than_free_plan(tmp_path):
+    from src.ingest import ingest_eod_incremental
+    client = Mock()
+    save_raw_json(
+        [{"symbol": "AAPL", "date": "2024-01-01"}],
+        tmp_path / "eod" / "AAPL_initial.json",
+    )
+    with pytest.raises(ValueError, match="Free Plan"):
+        ingest_eod_incremental(client, "AAPL", "2026-11-19", tmp_path)
+    client.get_all_pages.assert_not_called()

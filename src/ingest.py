@@ -15,8 +15,36 @@ STOCKS_BY_SECTOR = {
 
 BENCHMARK = "SPY"
 
-DATE_FROM = "2026-01-01"
-DATE_TO = "2026-11-19"
+
+def twelve_months_ago(today=None):
+    today = today or date.today()
+    try:
+        return today.replace(year=today.year - 1)
+    except ValueError:  # February 29 in a leap year
+        return today.replace(year=today.year - 1, day=28)
+
+
+# Rolling defaults for Marketstack's Free Plan
+DATE_FROM = twelve_months_ago().isoformat()
+DATE_TO = date.today().isoformat()
+
+
+def validate_eod_dates(date_from, date_to, today=None):
+    today = today or date.today()
+    start = date.fromisoformat(date_from)
+    end = date.fromisoformat(date_to)
+    earliest = twelve_months_ago(today)
+
+    if start > end:
+        raise ValueError("Start date must be on or before end date.")
+    if end > today:
+        raise ValueError("End date cannot be in the future.")
+    if start < earliest:
+        raise ValueError(
+            f"Marketstack Free Plan supports only the most recent 12 months "
+            f"({earliest} to {today}). Requested start date {start} is too old. "
+            "This is a historical-access limit, not an API credit issue."
+        )
 
 
 def get_symbols():
@@ -28,6 +56,7 @@ def get_symbols():
     return stocks + [BENCHMARK]
 
 def fetch_eod(client, symbol, date_from=DATE_FROM, date_to=DATE_TO):
+    validate_eod_dates(date_from, date_to)
     params = {
         "symbols": symbol,
         "date_from": date_from,
@@ -147,6 +176,7 @@ def ingest_eod_incremental(client, symbol, date_to, raw_dir="data/raw"):
 
     start_date = date.fromisoformat(latest) + timedelta(days=1)
     end_date = date.fromisoformat(date_to)
+    validate_eod_dates(date_to, date_to)
 
     if start_date > end_date:
         print(f"Skipping {symbol}: already up to date.")
@@ -173,6 +203,7 @@ def main():
         default="preview"
     )
     parser.add_argument("--symbols", nargs="+", default=None)
+    parser.add_argument("--date-from", default=DATE_FROM)
     parser.add_argument("--date-to", default=DATE_TO)
     parser.add_argument("--confirm-live", action="store_true")
 
@@ -184,10 +215,16 @@ def main():
     else:
         symbols = get_symbols()
 
+    if args.mode in ("preview", "eod"):
+        try:
+            validate_eod_dates(args.date_from, args.date_to)
+        except ValueError as exc:
+            parser.error(str(exc))
+
     if args.mode == "preview":
         print("Total symbols:", len(symbols))
         print("Symbols:", symbols)
-        print("Date range:", DATE_FROM, "to", DATE_TO)
+        print("Date range:", args.date_from, "to", args.date_to)
         print("Preview only: no API requests sent.")
         return
 
@@ -197,7 +234,10 @@ def main():
     client = MarketstackClient()
 
     if args.mode == "eod":
-        ingest_eod_batch(client, symbols=symbols)
+        ingest_eod_batch(
+            client, symbols=symbols,
+            date_from=args.date_from, date_to=args.date_to
+        )
 
     elif args.mode == "tickers":
         ingest_ticker_batch(client, symbols=symbols)
