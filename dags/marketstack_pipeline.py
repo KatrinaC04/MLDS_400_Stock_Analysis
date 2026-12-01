@@ -1,5 +1,6 @@
 import os
 from datetime import datetime, timedelta, date
+from pathlib import Path
 
 from airflow import DAG
 from airflow.exceptions import AirflowFailException
@@ -34,24 +35,88 @@ def _prepare():
     os.chdir(PROJECT_ROOT)
 
 
-def _end_date(ctx):
-    return ctx["params"]["date_to"] or ctx["ds"]
+MODES = ["bootstrap", "incremental", "load_only"]
+
+
+def _symbols(ctx):
+    """Requested symbols; an empty list means the full 25-symbol universe."""
+    from src import ingest
+    return list(ctx["params"]["symbols"]) or ingest.get_symbols()
+
+
+def _bootstrap_plan(ctx):
+    """Raw files the initial download would still have to fetch (1 credit each).
+
+    The EOD file name matches the one ingest_eod_batch writes, so the estimate
+    equals the number of requests that will really be sent.
+    """
+    from src import ingest
+    _prepare()
+    d_from = ctx["params"]["date_from"] or ingest.DATE_FROM
+    d_to = ctx["params"]["date_to"] or ingest.DATE_TO
+    if date.fromisoformat(d_from) > date.fromisoformat(d_to):
+        raise AirflowFailException(f"date_from {d_from} is after date_to {d_to}")
+    raw = Path("data/raw")
+    symbols = _symbols(ctx)
+    tickers = [s for s in symbols if not (raw / "tickers" / f"{s}.json").exists()]
+    eod = [s for s in symbols
+           if not (raw / "eod" / f"{s}_{d_from}_{d_to}.json").exists()]
+    return tickers, eod, d_from, d_to
+
+
+def _has_weekday(start, end):
+    return any((start + timedelta(days=i)).weekday() < 5
+               for i in range((end - start).days + 1))
+
+
+def _incremental_plan(ctx):
+    """Split symbols by what an incremental run would do (1 credit per symbol fetched).
+
+    fetch        : saved data ends before date_to and the gap contains a weekday
+    up_to_date   : nothing new can exist, so no API call is made
+    no_baseline  : no saved EOD file yet; incremental needs a bootstrap first
+    """
+    from src import ingest
+    _prepare()
+    end = date.fromisoformat(ctx["params"]["date_to"] or ctx["ds"])
+    fetch, up_to_date, no_baseline = [], [], []
+    for s in _symbols(ctx):
+        latest = ingest.get_latest_saved_eod_date(s)
+        if latest is None:
+            no_baseline.append(s)
+        elif _has_weekday(date.fromisoformat(latest) + timedelta(days=1), end):
+            fetch.append(s)
+        else:
+            up_to_date.append(s)
+    return fetch, up_to_date, no_baseline, end.isoformat()
 
 
 def branch_fn(**ctx):
-    """Skip the API when not requested or on weekends, to save credits."""
-    if not ctx["params"]["run_ingest"]:
-        return "skip_ingest"
-    if date.fromisoformat(_end_date(ctx)).weekday() >= 5:
-        print("End date is a weekend, skipping API calls.")
-        return "skip_ingest"
-    return "credit_guard"
+    """Route the run by ingestion_mode; load_only never touches the API."""
+    mode = ctx["params"]["ingestion_mode"]
+    if mode == "bootstrap":
+        return "credit_guard_bootstrap"
+    if mode == "incremental":
+        return "credit_guard_incremental"
+    return "skip_ingest"
 
 
-def credit_guard_fn(**ctx):
+def credit_guard_fn(mode, **ctx):
+    """Estimate the credits this run needs and stop before any API request if over budget."""
     from src import db
-    _prepare()
-    n = len(ctx["params"]["symbols"])
+    if mode == "bootstrap":
+        tickers, eod, _, _ = _bootstrap_plan(ctx)
+        n = len(tickers) + len(eod)
+        detail = f"{len(tickers)} ticker + {len(eod)} EOD files to download"
+    else:
+        fetch, up_to_date, no_baseline, _ = _incremental_plan(ctx)
+        if no_baseline:
+            raise AirflowFailException(
+                f"No saved EOD data for {no_baseline}. "
+                "Run ingestion_mode=bootstrap for these symbols first."
+            )
+        n = len(fetch)
+        detail = f"{len(fetch)} symbols to update, {len(up_to_date)} already up to date"
     with db.get_connection() as conn, conn.cursor() as cur:
         cur.execute(CREATE_RUNS_TABLE)
         cur.execute(
@@ -60,37 +125,74 @@ def credit_guard_fn(**ctx):
             WHERE date_trunc('month', started_at) = date_trunc('month', now())
             """
         )
-        used = INITIAL_CREDITS_USED + int(cur.fetchone()[0])
-    print(f"Credits used so far: {used}; this run needs: {n}")
-    if used + n > MONTHLY_CREDITS - SAFETY_MARGIN:
-        raise AirflowFailException(
-            f"Credit budget exceeded: {used}+{n} > {MONTHLY_CREDITS - SAFETY_MARGIN}"
-        )
+        used = int(ctx["params"]["credits_already_used"]) + int(cur.fetchone()[0])
+    limit = MONTHLY_CREDITS - SAFETY_MARGIN
+    print(f"[{mode}] {detail}. Credits used so far: {used}; this run needs: {n}; limit: {limit}")
+    if used + n > limit:
+        raise AirflowFailException(f"Credit budget exceeded: {used}+{n} > {limit}")
 
 
-def ingest_fn(**ctx):
-    _prepare()
-    from src import ingest
+def _client():
     from src.api_client import MarketstackClient
-    symbols = ctx["params"]["symbols"]
-    end = _end_date(ctx)
-    client = MarketstackClient()
-    saved = [ingest.ingest_eod_incremental(client, s, date_to=end) for s in symbols]
-    return {"credits": len(symbols), "files": sum(1 for p in saved if p)}
+    return MarketstackClient()
+
+
+def ingest_tickers_fn(**ctx):
+    """Initial download of ticker/company metadata (one JSON per symbol)."""
+    from src import ingest
+    tickers, _, _, _ = _bootstrap_plan(ctx)
+    if not tickers:
+        return {"credits": 0, "files": 0}
+    saved = ingest.ingest_ticker_batch(_client(), symbols=tickers)
+    return {"credits": len(saved), "files": len(saved)}
+
+
+def ingest_initial_eod_fn(**ctx):
+    """Initial download of historical EOD data for the requested window."""
+    from src import ingest
+    _, eod, d_from, d_to = _bootstrap_plan(ctx)
+    if not eod:
+        return {"credits": 0, "files": 0}
+    saved = ingest.ingest_eod_batch(_client(), symbols=eod, date_from=d_from, date_to=d_to)
+    return {"credits": len(saved), "files": len(saved)}
+
+
+def ingest_incremental_eod_fn(**ctx):
+    """Fetch EOD data after each symbol's latest saved date, up to date_to."""
+    from src import ingest
+    fetch, _, no_baseline, end = _incremental_plan(ctx)
+    if no_baseline:
+        raise AirflowFailException(f"No saved EOD data for {no_baseline}; bootstrap first.")
+    if not fetch:
+        return {"credits": 0, "files": 0}
+    client = _client()
+    saved = [ingest.ingest_eod_incremental(client, s, date_to=end) for s in fetch]
+    return {"credits": len(fetch), "files": sum(1 for f in saved if f)}
+
+
+def _require_raw(loader):
+    """Run a loader and turn a missing-raw-data error into an actionable message."""
+    try:
+        return loader()
+    except FileNotFoundError as e:
+        raise AirflowFailException(
+            f"{e} Trigger with ingestion_mode=bootstrap to download it, "
+            "or copy data/raw from the initial download."
+        )
 
 
 def load_tickers_fn(**_):
     from src import db
     _prepare()
     with db.get_connection() as conn:
-        return db.load_tickers(conn)
+        return _require_raw(lambda: db.load_tickers(conn))
 
 
 def load_eod_fn(**_):
     from src import db
     _prepare()
     with db.get_connection() as conn:
-        return db.load_eod_data(conn)
+        return _require_raw(lambda: db.load_eod_data(conn))
 
 
 def quality_fn(**_):
@@ -171,24 +273,48 @@ def log_metrics_fn(**ctx):
 
 with DAG(
     dag_id="marketstack_pipeline",
-    description="Marketstack ingest -> Postgres load -> quality check -> metrics",
+    description="Marketstack bootstrap/incremental/load_only ingest -> Postgres load -> quality check -> metrics",
     start_date=datetime(2026, 11, 1),
     schedule=None,                 # manual trigger to protect the free-tier quota
     catchup=False,
     default_args={"retries": 1, "retry_delay": timedelta(minutes=1)},
     params={
-        "run_ingest": Param(False, type="boolean",
-                            description="True calls the Marketstack API (uses credits)"),
-        "symbols": Param(["AAPL", "JPM", "XOM", "SPY"], type="array"),
-        "date_to": Param(None, type=["null", "string"],
-                         description="Incremental end date YYYY-MM-DD; empty = run date"),
+        "ingestion_mode": Param(
+            "load_only", type="string", enum=MODES,
+            description="bootstrap = initial tickers + EOD download; "
+                        "incremental = EOD after each symbol's latest saved date; "
+                        "load_only = no API calls (0 credits)"),
+        "symbols": Param(
+            [], type="array",
+            description="Symbols included in the API request; empty = all 25 "
+                        "(24 stocks + SPY)"),
+        "date_from": Param(
+            "2026-01-01", type="string",
+            description="Bootstrap start date YYYY-MM-DD"),
+        "date_to": Param(
+            None, type=["null", "string"],
+            description="Bootstrap or incremental end date YYYY-MM-DD; empty = "
+                        "2026-11-19 for bootstrap, the run date for incremental"),
+        "credits_already_used": Param(
+            INITIAL_CREDITS_USED, type="integer", minimum=0,
+            description="Credits already spent this month outside this DAG "
+                        "(0 for a fresh API key)"),
     },
     tags=["marketstack"],
 ) as dag:
 
-    branch = BranchPythonOperator(task_id="branch_ingest", python_callable=branch_fn)
-    credit_guard = PythonOperator(task_id="credit_guard", python_callable=credit_guard_fn)
-    ingest_task = PythonOperator(task_id="ingest_incremental", python_callable=ingest_fn)
+    branch = BranchPythonOperator(task_id="branch_ingestion_mode", python_callable=branch_fn)
+    guard_bootstrap = PythonOperator(task_id="credit_guard_bootstrap",
+                                     python_callable=credit_guard_fn,
+                                     op_kwargs={"mode": "bootstrap"})
+    ingest_tickers = PythonOperator(task_id="ingest_tickers", python_callable=ingest_tickers_fn)
+    ingest_initial_eod = PythonOperator(task_id="ingest_initial_eod",
+                                        python_callable=ingest_initial_eod_fn)
+    guard_incremental = PythonOperator(task_id="credit_guard_incremental",
+                                       python_callable=credit_guard_fn,
+                                       op_kwargs={"mode": "incremental"})
+    ingest_incremental_eod = PythonOperator(task_id="ingest_incremental_eod",
+                                            python_callable=ingest_incremental_eod_fn)
     skip_ingest = EmptyOperator(task_id="skip_ingest")
 
     load_tickers = PythonOperator(task_id="load_tickers", python_callable=load_tickers_fn,
@@ -198,6 +324,8 @@ with DAG(
     log_metrics = PythonOperator(task_id="log_run_metrics", python_callable=log_metrics_fn,
                                  trigger_rule="all_done")
 
-    branch >> [credit_guard, skip_ingest]
-    credit_guard >> ingest_task
-    [ingest_task, skip_ingest] >> load_tickers >> load_eod >> quality >> log_metrics
+    branch >> [guard_bootstrap, guard_incremental, skip_ingest]
+    guard_bootstrap >> ingest_tickers >> ingest_initial_eod
+    guard_incremental >> ingest_incremental_eod
+    [ingest_initial_eod, ingest_incremental_eod, skip_ingest] >> load_tickers
+    load_tickers >> load_eod >> quality >> log_metrics
